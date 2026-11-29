@@ -54,6 +54,7 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import textwrap
           from pathlib import Path
 
           def y(value: str) -> str:
@@ -70,53 +71,59 @@ jobs:
           if not model:
               model = "deepseek-v4-pro"
 
-          config = f'''# Generated at workflow runtime. Do not commit this file.
-          server: "http://cairn-server:8000"
+          config = textwrap.dedent(f'''
+              # Generated at workflow runtime. Do not commit this file.
+              server: "http://cairn-server:8000"
 
-          common_env:
-            TSEC_SERVER_HOST: "127.0.0.1:8000"
-            TSEC_AGENT_TOKEN: {y(os.environ["TSEC_AGENT_TOKEN"])}
+              common_env:
+                TSEC_SERVER_HOST: "127.0.0.1:8000"
+                TSEC_AGENT_TOKEN: {y(os.environ["TSEC_AGENT_TOKEN"])}
 
-          runtime:
-            interval: 3
-            max_workers: 2
-            max_running_projects: 1
-            max_project_workers: 2
-            healthcheck_timeout: 20
-            worker_healthcheck: "startup_only"
-            prompt_group: "default"
+              runtime:
+                interval: 3
+                max_workers: 2
+                max_running_projects: 1
+                max_project_workers: 2
+                healthcheck_timeout: 20
+                worker_healthcheck: "startup_only"
+                prompt_group: "default"
 
-          tasks:
-            bootstrap:
-              timeout: 300
-              conclude_timeout: 90
-            reason:
-              timeout: 300
-              max_intents: 2
-            explore:
-              timeout: 300
-              conclude_timeout: 90
+              tasks:
+                bootstrap:
+                  timeout: 300
+                  conclude_timeout: 90
+                reason:
+                  timeout: 300
+                  max_intents: 2
+                explore:
+                  timeout: 300
+                  conclude_timeout: 90
 
-          container:
-            image: "ghcr.io/oritera/cairn-worker-container:latest"
-            network_mode: "host"
-            completed_action: "stop"
+              container:
+                image: "ghcr.io/oritera/cairn-worker-container:latest"
+                network_mode: "host"
+                completed_action: "stop"
 
-          workers:
-            - name: "cairn-claudecode"
-              type: "claudecode"
-              task_types: [bootstrap, reason, explore]
-              max_running: 2
-              priority: 0
-              env:
-                ANTHROPIC_MODEL: {y(model)}
-                ANTHROPIC_BASE_URL: {y(base_url)}
-                ANTHROPIC_AUTH_TOKEN: {y(api_key)}
-          '''
+              workers:
+                - name: "cairn-claudecode"
+                  type: "claudecode"
+                  task_types: [bootstrap, reason, explore]
+                  max_running: 2
+                  priority: 0
+                  env:
+                    ANTHROPIC_MODEL: {y(model)}
+                    ANTHROPIC_BASE_URL: {y(base_url)}
+                    ANTHROPIC_AUTH_TOKEN: {y(api_key)}
+          ''').lstrip("\n")
 
-          # Remove the common indentation introduced by the Python literal.
-          import textwrap
-          Path("dispatch.yaml").write_text(textwrap.dedent(config), encoding="utf-8")
+          # Validate generated YAML syntax if PyYAML is available.
+          try:
+              import yaml
+              yaml.safe_load(config)
+          except ImportError:
+              pass
+
+          Path("dispatch.yaml").write_text(config, encoding="utf-8")
           os.chmod("dispatch.yaml", 0o600)
           PY
 
@@ -130,7 +137,9 @@ jobs:
 
           # Upstream Compose publishes 8000 on every interface. Restrict it to
           # loopback so the only remote entry point is the authenticated proxy.
-          sed -i 's/"8000:8000"/"127.0.0.1:8000:8000"/' docker-compose.yaml
+          if ! grep -q '127.0.0.1:8000:8000' docker-compose.yaml; then
+            sed -i -E 's/(["'\'']?)(0\.0\.0\.0:)?8000:8000\1/"127.0.0.1:8000:8000"/g' docker-compose.yaml
+          fi
           grep -q '127.0.0.1:8000:8000' docker-compose.yaml || {
             echo "::error::Could not restrict Cairn port to loopback"; exit 1;
           }
@@ -154,8 +163,12 @@ jobs:
 
           # Give the dispatcher time to parse its YAML and initialize its worker driver.
           sleep 10
-          DISPATCHER_STATE="$(docker inspect --format '{{.State.Status}}' cairn-dispatcher 2>/dev/null || true)"
-          DISPATCHER_RESTARTS="$(docker inspect --format '{{.RestartCount}}' cairn-dispatcher 2>/dev/null || echo 99)"
+          DISPATCHER_ID="$(docker compose ps -q cairn-dispatcher 2>/dev/null || true)"
+          if [ -z "$DISPATCHER_ID" ]; then
+            DISPATCHER_ID="cairn-dispatcher"
+          fi
+          DISPATCHER_STATE="$(docker inspect --format '{{.State.Status}}' "$DISPATCHER_ID" 2>/dev/null || true)"
+          DISPATCHER_RESTARTS="$(docker inspect --format '{{.RestartCount}}' "$DISPATCHER_ID" 2>/dev/null || echo 99)"
           [ "$DISPATCHER_STATE" = "running" ] && [ "$DISPATCHER_RESTARTS" = "0" ] || {
             echo "::error::Cairn dispatcher failed to stay running. Check the dispatcher configuration and LLM provider secrets.";
             exit 1;
@@ -172,7 +185,7 @@ jobs:
 
           CAIRN_BASIC_PASS="$(openssl rand -hex 18)"
           echo "::add-mask::$CAIRN_BASIC_PASS"
-          printf '%s\n%s\n' "$CAIRN_BASIC_PASS" "$CAIRN_BASIC_PASS" \
+          printf '%s\n' "$CAIRN_BASIC_PASS" \
             | sudo htpasswd -ci /etc/nginx/.htpasswd "$CAIRN_BASIC_USER" >/dev/null
           sudo chown root:www-data /etc/nginx/.htpasswd
           sudo chmod 640 /etc/nginx/.htpasswd
@@ -243,6 +256,9 @@ jobs:
           echo "Waiting for Cloudflare Quick Tunnel..."
           URL=""
           for i in $(seq 1 30); do
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared exited unexpectedly"; exit 1;
+            fi
             URL="$(grep -oE 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
               /tmp/cairn-cloudflared.log 2>/dev/null | head -1 || true)"
             if [ -n "$URL" ]; then
