@@ -1,25 +1,34 @@
 name: artex-tunnel
 
-# ARTEX di GitHub Actions + Cloudflare Quick Tunnel.
-# v4 (26 Nov 2026, cepet): JANGAN pakai setup token sama sekali.
-# Token tidak pernah ketangkap dari `docker compose logs` di runner
-# (run #4 dan #5: health OK, token 0 baris). Sebagai gantinya workflow
-# membuat password admin sendiri via reset-password.sh resmi ARTEX,
-# lalu restart ARTEX. Login langsung pakai username ARTEX + password
-# itu — tidak perlu halaman /setup / token.
-# Yang WAJIB disembunyikan dari log: URL tunnel + password admin.
-# Keduanya hanya dikirim ke Telegram via Secrets.
-# Cara pakai: Actions tab -> artex-tunnel -> Run workflow.
-# Tunggu pesan Telegram, buka URL, login sebagai ARTEX.
-# Satu run tahan sampai 6 jam, lalu jalankan lagi bila perlu.
+# ARTEX v0.7.1 di GitHub Actions + Cloudflare Quick Tunnel.
+# Mendukung default baru ARTEX_SANDBOX=required (profile sandbox + ARTEX_RUNNER_TOKEN
+# + akses Docker socket) maupun mode degraded ARTEX_SANDBOX=off.
 #
-# Secrets yang wajib diisi dulu (repo Settings > Secrets and variables
-# > Actions > New repository secret):
+# Secrets wajib (Settings - Secrets and variables - Actions):
 #   TELEGRAM_BOT_TOKEN - token dari @BotFather
-#   TELEGRAM_CHAT_ID   - chat id kamu (dari @userinfobot / getUpdates)
+#   TELEGRAM_CHAT_ID   - chat id kamu
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Tag rilis ARTEX"
+        required: true
+        default: "v0.7.1"
+        type: string
+      sandbox_mode:
+        description: "Mode sandbox (required = default v0.7.1, off = degraded tanpa runner)"
+        required: true
+        default: "required"
+        type: choice
+        options:
+          - required
+          - "off"
+      use_ghcr:
+        description: "Pakai image prebuilt GHCR (sangat disarankan untuk sandbox mode)"
+        required: true
+        default: true
+        type: boolean
 
 jobs:
   tunnel:
@@ -33,61 +42,185 @@ jobs:
           df -h
 
       - name: Clone ARTEX
-        run: git clone --depth 1 https://github.com/BaaRai/ARTEX artex
+        env:
+          ARTEX_TAG: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$ARTEX_TAG" https://github.com/BaaRai/ARTEX artex
 
       - name: Start ARTEX
         working-directory: artex
+        env:
+          USE_GHCR: ${{ inputs.use_ghcr }}
+          ARTEX_TAG: ${{ inputs.version }}
+          SANDBOX_MODE: ${{ inputs.sandbox_mode }}
         run: |
           set -euo pipefail
+
           PW=$(openssl rand -hex 16)
-          printf 'POSTGRES_USER=artex\nPOSTGRES_DB=artex\nPOSTGRES_PASSWORD=%s\n' "$PW" > .env
-          docker compose up -d --build
-          echo "Waiting for ARTEX (up to 5 min)..."
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8787/api/health > /dev/null; then
-              echo "ARTEX is up"
-              break
+          echo "::add-mask::$PW"
+
+          RUNNER_TOKEN=$(openssl rand -hex 32)
+          echo "::add-mask::$RUNNER_TOKEN"
+
+          # Salin default v0.7.1 (image worker, egress-proxy, sandbox config) dari .env.example
+          if [ -f .env.example ]; then
+            cp .env.example .env
+            printf '\n' >> .env
+          else
+            : > .env
+          fi
+
+          set_env() {
+            local key="$1" val="$2"
+            if grep -q "^${key}=" .env; then
+              sed -i "s|^${key}=.*|${key}=${val}|" .env
+            else
+              printf '%s=%s\n' "$key" "$val" >> .env
             fi
-            sleep 10
-          done
-          curl -fsS http://127.0.0.1:8787/api/health
-          # Buat password admin langsung via script resmi ARTEX — TIDAK
-          # perlu setup token / halaman /setup sama sekali. Username admin
-          # ARTEX itu tetap "ARTEX". Password ini HANYA dikirim via Telegram,
-          # tidak pernah dicetak di log.
+          }
+
+          set_env POSTGRES_USER artex
+          set_env POSTGRES_DB artex
+          set_env POSTGRES_PASSWORD "$PW"
+          set_env ARTEX_SANDBOX "$SANDBOX_MODE"
+
+          if [ "$SANDBOX_MODE" = "required" ]; then
+            set_env ARTEX_RUNNER_TOKEN "$RUNNER_TOKEN"
+            export COMPOSE_PROFILES="sandbox"
+            set_env COMPOSE_PROFILES "sandbox"
+
+            # Pastikan runner dapat mengakses Docker socket di ubuntu-latest
+            if [ -S /var/run/docker.sock ] && grep -Eq '^#?\s*DOCKER_GID=' .env; then
+              DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+              set_env DOCKER_GID "$DOCKER_GID"
+            fi
+          fi
+
+          # Deteksi GHCR Compose preset (#472)
+          GHCR_FILE=$(find . -maxdepth 2 -type f \( -iname '*ghcr*.yml' -o -iname '*ghcr*.yaml' \) | head -n 1 || true)
+          STARTED=false
+
+          if [ "$USE_GHCR" = "true" ] && [ -n "$GHCR_FILE" ]; then
+            echo "GHCR compose preset ditemukan: $GHCR_FILE (sandbox=${SANDBOX_MODE})"
+            COMPOSE_DIR=$(dirname "$GHCR_FILE")
+            if [ "$COMPOSE_DIR" != "." ]; then
+              cp .env "$COMPOSE_DIR/.env"
+            fi
+
+            if grep -Eq 'image:.*postgres' "$GHCR_FILE"; then
+              export COMPOSE_FILE="$GHCR_FILE"
+            else
+              export COMPOSE_FILE="docker-compose.yml:$GHCR_FILE"
+            fi
+
+            if docker compose pull; then
+              # Pre-pull image worker & egress-proxy GHCR yang direferensikan (kecuali ghidra)
+              if [ "$SANDBOX_MODE" = "required" ]; then
+                EXTRA_IMAGES=$({ docker compose config 2>/dev/null || true; cat .env; } \
+                  | grep -oE 'ghcr\.io/[A-Za-z0-9._/-]+(:[A-Za-z0-9._-]+(@sha256:[a-f0-9]+)?|@sha256:[a-f0-9]+)' \
+                  | grep -vi ghidra \
+                  | sort -u || true)
+                for img in $EXTRA_IMAGES; do
+                  echo "Pulling sandbox image: $img"
+                  docker pull "$img" || true
+                done
+              fi
+              docker compose up -d
+              STARTED=true
+            else
+              echo "::warning::Pull GHCR gagal, fallback ke build lokal docker-compose.yml"
+            fi
+          fi
+
+          if [ "$STARTED" != "true" ]; then
+            export COMPOSE_FILE="docker-compose.yml"
+            docker compose up -d --build
+            if [ "$SANDBOX_MODE" = "required" ]; then
+              if ! docker images --format '{{.Repository}}' | grep -qi 'worker'; then
+                echo "::warning::Image artex-worker belum terlihat di Docker lokal. Mode build lokal mungkin butuh build manual dari install.sh; disarankan gunakan use_ghcr=true."
+              fi
+            fi
+          fi
+
+          # Verifikasi artex-runner menyala jika ARTEX_SANDBOX=required
+          if [ "$SANDBOX_MODE" = "required" ]; then
+            echo "Verifying artex-runner..."
+            RUNNER_OK=false
+            for i in $(seq 1 12); do
+              if docker compose ps --status running --services 2>/dev/null | grep -qi 'runner'; then
+                RUNNER_OK=true
+                break
+              fi
+              sleep 5
+            done
+            if [ "$RUNNER_OK" != "true" ]; then
+              echo "::error::artex-runner tidak berjalan padahal ARTEX_SANDBOX=required"
+              docker compose ps -a || true
+              docker compose logs --tail=80 || true
+              exit 1
+            fi
+            echo "artex-runner is running"
+          fi
+
+          wait_health() {
+            local label="$1"
+            echo "Waiting for ARTEX (${label}, up to 5 min)..."
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:8787/api/health > /dev/null 2>&1 \
+                || curl -fsS http://127.0.0.1:8787/health > /dev/null 2>&1; then
+                echo "ARTEX is up (${label})"
+                curl -fsS http://127.0.0.1:8787/api/health 2>/dev/null \
+                  || curl -fsS http://127.0.0.1:8787/health
+                echo ""
+                return 0
+              fi
+              sleep 10
+            done
+            echo "::error::ARTEX tidak merespons healthcheck (${label})"
+            docker compose logs --tail=80 || true
+            exit 1
+          }
+
+          wait_health "initial boot"
+
+          # Set password admin langsung via reset-password.sh resmi ARTEX
           ADMIN_PASS=$(openssl rand -hex 12)
           echo "::add-mask::$ADMIN_PASS"
           printf '%s' "$ADMIN_PASS" > /tmp/artex-admin-pass.txt
           chmod 600 /tmp/artex-admin-pass.txt
+
+          if [ ! -f ./reset-password.sh ]; then
+            echo "::error::reset-password.sh tidak ditemukan di rilis ${ARTEX_TAG}"
+            exit 1
+          fi
           chmod +x ./reset-password.sh
           ./reset-password.sh -m docker -p "$ADMIN_PASS" -y
+
           echo "Admin password set, restarting ARTEX..."
-          docker compose restart artex
-          echo "Waiting for ARTEX after restart (up to 5 min)..."
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8787/api/health > /dev/null; then
-              echo "ARTEX is up after restart"
-              break
-            fi
-            sleep 10
-          done
-          curl -fsS http://127.0.0.1:8787/api/health
+          docker compose restart artex || docker compose restart
+          wait_health "after restart"
 
       - name: Open tunnel and notify via Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ARTEX_TAG: ${{ inputs.version }}
+          SANDBOX_MODE: ${{ inputs.sandbox_mode }}
         run: |
           set -euo pipefail
           if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
-            echo "::error::Isi dulu Secrets TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di repo Settings > Secrets and variables > Actions"
+            echo "::error::Isi dulu Secrets TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di Settings - Secrets and variables - Actions"
             exit 1
           fi
+
           curl -fsSL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x /tmp/cloudflared
-          # Jalan di background, output HANYA ke file (tidak ke log job).
+
+          # Output tunnel hanya ke file lokal, tidak dicetak ke log Actions
           /tmp/cloudflared tunnel --url http://127.0.0.1:8787 > /tmp/cf.log 2>&1 &
           CF_PID=$!
+
           echo "Waiting for tunnel URL (up to 5 min)..."
           URL=""
           for i in $(seq 1 30); do
@@ -97,24 +230,29 @@ jobs:
             fi
             sleep 10
           done
+
           if [ -z "$URL" ]; then
             echo "::error::Tunnel URL tidak muncul"
             exit 1
           fi
           echo "::add-mask::$URL"
+
           ADMIN_PASS=$(cat /tmp/artex-admin-pass.txt 2>/dev/null || true)
+          rm -f /tmp/artex-admin-pass.txt
           if [ -z "$ADMIN_PASS" ]; then
             echo "::error::Admin password file hilang"
             exit 1
           fi
           echo "::add-mask::$ADMIN_PASS"
-          MESSAGE=$(printf 'ARTEX siap!\n\nURL: %s\nUsername: ARTEX\nPassword: %s\n\nBuka URL, login dengan username + password di atas. Tidak perlu setup token. Link + password ini hanya berlaku selama run ini jalan (maks 6 jam).' "$URL" "$ADMIN_PASS")
+
+          MESSAGE=$(printf 'ARTEX %s siap! (sandbox: %s)\n\nURL: %s\nUsername: ARTEX\nPassword: %s\n\nBuka URL, login dengan username + password di atas. Untuk mode sandbox=required, approve dulu Task Scope di panel agar agent mendapat akses jaringan. Berlaku selama run ini aktif (maks 6 jam).' "$ARTEX_TAG" "$SANDBOX_MODE" "$URL" "$ADMIN_PASS")
           RESP=$(curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=${MESSAGE}")
+
           case "$RESP" in
             *'"ok":true'*) echo "Telegram sent, tunnel running - job stays alive up to 6h" ;;
             *) echo "::error::Gagal kirim Telegram (cek bot token / chat id)"; exit 1 ;;
           esac
-          # Jaga run tetap hidup selama tunnel jalan.
+
           wait "$CF_PID"
