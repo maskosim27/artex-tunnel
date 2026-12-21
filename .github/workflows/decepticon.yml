@@ -100,6 +100,10 @@ jobs:
             echo "WEB_PORT=${APP_PORT}"
             echo "DECEPTICON_TELEMETRY=0"
 
+            # Give LiteLLM and LangGraph a generous cold-start budget on Actions runners.
+            # The health-check start_period honors this value.
+            echo "DECEPTICON_STARTUP_TIMEOUT_SECONDS=1200"
+
             if [[ "${CUSTOM_OK}" == "true" ]]; then
               echo "CUSTOM_OPENAI_API_BASE=${CUSTOM_OPENAI_API_BASE}"
               echo "CUSTOM_OPENAI_API_KEY=${CUSTOM_OPENAI_API_KEY}"
@@ -115,27 +119,31 @@ jobs:
           } > "${DECEPTICON_HOME}/.env"
           chmod 600 "${DECEPTICON_HOME}/.env"
 
-          # ── 4. Start Web Dashboard ──
-          echo "Starting Decepticon web dashboard..."
+          # ── 4. Start the stack WITHOUT --wait ──
+          # The langgraph healthcheck can be strict during cold start. Starting
+          # with `up -d` and polling /ok ourselves avoids the Compose
+          # "dependency failed to start: container decepticon-langgraph is unhealthy"
+          # abort while still guaranteeing LangGraph is truly ready before the tunnel.
+          echo "Starting Decepticon stack..."
           cd "${DECEPTICON_HOME}"
           docker compose --profile web up -d
 
-          # ── 5. Wait until the Web Dashboard responds (200 or 401) ──
-          echo "Waiting for Decepticon web dashboard (up to 10 minutes)..."
-          READY="false"
-          for i in $(seq 1 60); do
-            HTTP_CODE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
-              "http://127.0.0.1:${APP_PORT}" 2>/dev/null || true)"
-            if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then
-              READY="true"
+          # ── 5. Poll LangGraph /ok until HTTP 200 (up to 15 minutes) ──
+          echo "Waiting for LangGraph /ok endpoint (up to 15 minutes)..."
+          LANGGRAPH_READY="false"
+          for i in $(seq 1 90); do
+            HTTP_CODE="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+              "http://127.0.0.1:2024/ok" 2>/dev/null || true)"
+            if [[ "${HTTP_CODE}" == "200" ]]; then
+              LANGGRAPH_READY="true"
               break
             fi
             sleep 10
           done
 
-          if [[ "${READY}" != "true" ]]; then
-            echo "::error::Decepticon web dashboard is not ready. Container logs:"
-            docker compose logs --tail 80 web 2>&1 | sed -E \
+          if [[ "${LANGGRAPH_READY}" != "true" ]]; then
+            echo "::error::LangGraph /ok did not return 200. Container logs:"
+            docker compose logs --tail 120 langgraph 2>&1 | sed -E \
               -e "s/${DECEPTICON_PASSWORD}/[REDACTED]/g" \
               -e "s/${DECEPTICON_WEB_AUTH}/[REDACTED]/g" \
               -e "s/${CUSTOM_OPENAI_API_KEY:-__unset__}/[REDACTED]/g" \
@@ -145,9 +153,33 @@ jobs:
               -e "s/${DEEPSEEK_API_KEY:-__unset__}/[REDACTED]/g" || true
             exit 1
           fi
+          echo "LangGraph is ready (/ok returned 200)."
+
+          # ── 6. Poll Web Dashboard port (200 or 401 = ready) ──
+          echo "Waiting for Decepticon web dashboard (up to 10 minutes)..."
+          DASHBOARD_READY="false"
+          for i in $(seq 1 60); do
+            HTTP_CODE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' \
+              "http://127.0.0.1:${APP_PORT}" 2>/dev/null || true)"
+            if [[ "${HTTP_CODE}" == "200" || "${HTTP_CODE}" == "401" ]]; then
+              DASHBOARD_READY="true"
+              break
+            fi
+            sleep 10
+          done
+
+          if [[ "${DASHBOARD_READY}" != "true" ]]; then
+            echo "::error::Decepticon web dashboard is not ready. Container logs:"
+            docker compose logs --tail 80 web 2>&1 | sed -E \
+              -e "s/${DECEPTICON_PASSWORD}/[REDACTED]/g" \
+              -e "s/${DECEPTICON_WEB_AUTH}/[REDACTED]/g" \
+              -e "s/${CUSTOM_OPENAI_API_KEY:-__unset__}/[REDACTED]/g" \
+              -e "s/${OPENAI_API_KEY:-__unset__}/[REDACTED]/g" || true
+            exit 1
+          fi
           echo "Decepticon web dashboard is ready."
 
-          # ── 6. Cloudflare Quick Tunnel ──
+          # ── 7. Cloudflare Quick Tunnel ──
           echo "Installing cloudflared..."
           curl -fsSL -o /tmp/cloudflared \
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
@@ -179,7 +211,7 @@ jobs:
           fi
           echo "::add-mask::${TUNNEL_URL}"
 
-          # ── 7. Telegram notification ──
+          # ── 8. Telegram notification ──
           if [[ "${CUSTOM_OK}" == "true" ]]; then
             LLM_NOTE="LLM: custom OpenAI-compatible gateway (${CUSTOM_OPENAI_API_BASE}), model ${CUSTOM_OPENAI_MODEL}."
           elif [[ -n "${OPENAI_API_KEY:-}" ]]; then
